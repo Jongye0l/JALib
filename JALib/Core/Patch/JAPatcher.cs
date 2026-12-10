@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +14,7 @@ namespace JALib.Core.Patch;
 public class JAPatcher : IDisposable {
 
     private static bool _isOldHarmony;
+    internal static readonly bool IsHarmony24 = typeof(Harmony).Assembly.GetType("HarmonyLib.MethodCreator") != null;
     private List<JAPatchBaseAttribute> patchData;
     private JAMod mod;
     public event FailPatch OnFailPatch;
@@ -38,20 +40,27 @@ public class JAPatcher : IDisposable {
         MethodInfo reversePatchMethod = patchFunctions.Method("ReversePatch");
         harmony.CreateReversePatcher(reversePatchMethod, new HarmonyMethod(((Delegate) PatchReversePatchReverse).Method)).Patch();
         harmony.CreateReversePatcher(reversePatchMethod, new HarmonyMethod(((Delegate) UpdateReversePatch).Method)).Patch();
-        Type methodPatcher = assembly.GetType("HarmonyLib.MethodPatcher");
-        harmony.CreateReversePatcher(methodPatcher.Method("PrefixAffectsOriginal"), new HarmonyMethod(((Delegate) JAMethodPatcher.PrefixAffectsOriginal).Method)).Patch();
-        harmony.Patch(((Delegate) JAMethodPatcher.AddOverride).Method, transpiler: new HarmonyMethod(((Delegate) JAMethodPatcher.EmitterPatch).Method));
-        harmony.CreateReversePatcher(methodPatcher.Method("CreateReplacement"), new HarmonyMethod(((Delegate) JAMethodPatcher.CreateReplacement).Method)).Patch();
+        Type methodPatcher = IsHarmony24 ? assembly.GetType("HarmonyLib.MethodCreator") : assembly.GetType("HarmonyLib.MethodPatcher");
+        MethodInfo prefixAffectsOriginal = IsHarmony24
+            ? assembly.GetType("HarmonyLib.MethodPatcherTools").Method("PrefixAffectsOriginal")
+            : methodPatcher.Method("PrefixAffectsOriginal");
+        harmony.CreateReversePatcher(prefixAffectsOriginal, new HarmonyMethod(((Delegate) JAMethodPatcher.PrefixAffectsOriginal).Method)).Patch();
+        if(!IsHarmony24) harmony.Patch(((Delegate) JAMethodPatcher.AddOverride).Method, transpiler: new HarmonyMethod(((Delegate) JAMethodPatcher.EmitterPatch).Method));
+        MethodInfo createReplacementDelegate = (IsHarmony24 ? (Delegate) JAMethodPatcher.CreateReplacement24 : JAMethodPatcher.CreateReplacement).Method;
+        harmony.CreateReversePatcher(methodPatcher.Method("CreateReplacement"), new HarmonyMethod(createReplacementDelegate)).Patch();
         harmony.CreateReversePatcher(assembly.GetType("HarmonyLib.HarmonySharedState").Method("GetPatchInfo"), new HarmonyMethod(((Delegate) GetPatchInfo).Method)).Patch();
         MethodInfo updateMethod = typeof(Harmony).Assembly.GetType("HarmonyLib.HarmonySharedState").Method("UpdatePatchInfo");
         harmony.CreateReversePatcher(updateMethod, new HarmonyMethod(((Delegate) UpdatePatchInfo).Method)).Patch();
         harmony.CreateReversePatcher(updateMethod, new HarmonyMethod(((Delegate) UpdatePatchInfoOnlyPatchInfo).Method)).Patch();
         harmony.CreateReversePatcher(updateMethod, new HarmonyMethod(((Delegate) UpdatePatchInfoOnlyReplacement).Method)).Patch();
         harmony.Patch(((Delegate) JAMethodPatcher.SortPatchMethods).Method, transpiler: new HarmonyMethod(((Delegate) JAMethodPatcher.SortPatchMethodsTranspiler).Method));
+        harmony.Patch(((Delegate) JAMethodPatcher.SortPatchMethodsNoReturn).Method, transpiler: new HarmonyMethod(((Delegate) JAMethodPatcher.SortPatchMethodsNoReturnTranspiler).Method));
+        harmony.Patch(((Delegate) JAMethodPatcher.CreateOriginalPatcher).Method, transpiler: new HarmonyMethod(((Delegate) JAMethodPatcher.CreateOriginalPatcherTranspiler).Method));
         JALogger.LogInternal("Start Enter the Harmony Locker.(2/4)");
         lock(HarmonyLocker) {
             JALogger.LogInternal("Start JAPatcher Patches.(3/4)");
-            JAMethodPatcher.LoadAddPrePostMethod(harmony);
+            if(IsHarmony24) JAMethodPatcher.LoadAddPrePostMethod24(harmony);
+            else JAMethodPatcher.LoadAddPrePostMethod(harmony);
             harmony.Patch(patchFunctions.Method("UpdateWrapper"), new HarmonyMethod(((Delegate) PatchUpdateWrapperPatch).Method));
             harmony.Patch(patchFunctions.Method("ReversePatch"), new HarmonyMethod(((Delegate) PatchReversePatchPatch).Method));
             harmony.Patch(assembly.GetType("HarmonyLib.MethodCopier").Method("GetInstructions"), new HarmonyMethod(((Delegate) GetInstructions).Method));
@@ -94,6 +103,33 @@ public class JAPatcher : IDisposable {
         return replacement;
     }
 
+    private static void SkipToCreateReplacement(IEnumerator<CodeInstruction> enumerator, List<CodeInstruction> list) {
+        if(IsHarmony24) {
+            // ---- original code C# ----
+            // var patcher = new MethodCreator(new MethodCreatorConfig(...));
+            // var (replacement, finalInstructions) = patcher.CreateReplacement();
+            // ---- replace code C# ----
+            // var (replacement, finalInstructions) = JAMethodPatcher.CreateReplacement24(new JAMethodPatcher(...));
+            while(enumerator.MoveNext()) {
+                CodeInstruction code = enumerator.Current;
+                if((code.opcode == OpCodes.Call || code.opcode == OpCodes.Callvirt) &&
+                   code.operand is MethodInfo { Name: "CreateReplacement" }) break;
+            }
+            list.Add(new CodeInstruction(OpCodes.Call, ((Func<JAMethodPatcher, (MethodInfo, Dictionary<int, CodeInstruction>)>) JAMethodPatcher.CreateReplacement24).Method));
+            return;
+        }
+        while(enumerator.MoveNext()) {
+            CodeInstruction code = enumerator.Current;
+            if(code.opcode != OpCodes.Ldloca_S && code.opcode != OpCodes.Ldloca) continue;
+            enumerator.MoveNext();
+            if(enumerator.Current.opcode != OpCodes.Call && enumerator.Current.opcode != OpCodes.Callvirt ||
+               enumerator.Current.operand is not MethodInfo { Name: "CreateReplacement" }) continue;
+            list.Add(code);
+            break;
+        }
+        list.Add(new CodeInstruction(OpCodes.Call, typeof(JAMethodPatcher).Method(nameof(JAMethodPatcher.CreateReplacement))));
+    }
+
     private static MethodInfo PatchUpdateWrapperReverse(MethodBase original, PatchInfo patchInfo, JAInternalPatchInfo jaInternalPatchInfo) {
         _ = Transpiler(null);
         throw new NotImplementedException();
@@ -106,16 +142,7 @@ public class JAPatcher : IDisposable {
                 new(OpCodes.Newobj, typeof(JAMethodPatcher).Constructor(typeof(MethodBase), typeof(PatchInfo), typeof(JAInternalPatchInfo)))
             ];
             using IEnumerator<CodeInstruction> enumerator = instructions.GetEnumerator();
-            while(enumerator.MoveNext()) {
-                CodeInstruction code = enumerator.Current;
-                if(code.opcode != OpCodes.Ldloca_S && code.opcode != OpCodes.Ldloca) continue;
-                enumerator.MoveNext();
-                if(enumerator.Current.opcode != OpCodes.Call && enumerator.Current.opcode != OpCodes.Callvirt ||
-                   enumerator.Current.operand is not MethodInfo { Name: "CreateReplacement" }) continue;
-                list.Add(code);
-                break;
-            }
-            list.Add(new CodeInstruction(OpCodes.Call, ((Delegate) JAMethodPatcher.CreateReplacement).Method));
+            SkipToCreateReplacement(enumerator, list);
             while(enumerator.MoveNext()) list.Add(enumerator.Current);
             return list;
         }
@@ -148,16 +175,7 @@ public class JAPatcher : IDisposable {
                 new(OpCodes.Newobj, typeof(JAMethodPatcher).Constructor(typeof(HarmonyMethod), typeof(MethodBase), typeof(JAInternalPatchInfo), typeof(MethodInfo)))
             ];
             using IEnumerator<CodeInstruction> enumerator = instructions.GetEnumerator();
-            while(enumerator.MoveNext()) {
-                CodeInstruction code = enumerator.Current;
-                if(code.opcode != OpCodes.Ldloca_S && code.opcode != OpCodes.Ldloca) continue;
-                enumerator.MoveNext();
-                if(enumerator.Current.opcode != OpCodes.Call && enumerator.Current.opcode != OpCodes.Callvirt ||
-                   enumerator.Current.operand is not MethodInfo { Name: "CreateReplacement" }) continue;
-                list.Add(code);
-                break;
-            }
-            list.Add(new CodeInstruction(OpCodes.Call, typeof(JAMethodPatcher).Method(nameof(JAMethodPatcher.CreateReplacement))));
+            SkipToCreateReplacement(enumerator, list);
             while(enumerator.MoveNext()) list.Add(enumerator.Current);
             return list;
         }
@@ -175,16 +193,7 @@ public class JAPatcher : IDisposable {
                 new(OpCodes.Newobj, typeof(JAMethodPatcher).Constructor(typeof(ReversePatchData), typeof(PatchInfo), typeof(JAInternalPatchInfo)))
             ];
             using IEnumerator<CodeInstruction> enumerator = instructions.GetEnumerator();
-            while(enumerator.MoveNext()) {
-                CodeInstruction code = enumerator.Current;
-                if(code.opcode != OpCodes.Ldloca_S && code.opcode != OpCodes.Ldloca) continue;
-                enumerator.MoveNext();
-                if(enumerator.Current.opcode != OpCodes.Call && enumerator.Current.opcode != OpCodes.Callvirt ||
-                   enumerator.Current.operand is not MethodInfo { Name: "CreateReplacement" }) continue;
-                list.Add(code);
-                break;
-            }
-            list.Add(new CodeInstruction(OpCodes.Call, typeof(JAMethodPatcher).Method(nameof(JAMethodPatcher.CreateReplacement))));
+            SkipToCreateReplacement(enumerator, list);
             while(enumerator.MoveNext()) {
                 CodeInstruction code = enumerator.Current;
                 if(code.operand is FieldInfo { Name: "method" }) code.operand = SimpleReflect.Field(typeof(ReversePatchData), nameof(ReversePatchData.PatchMethod));
@@ -219,6 +228,8 @@ public class JAPatcher : IDisposable {
             HarmonyPatchType.Transpiler => AllPatchType.AllTranspiler,
             HarmonyPatchType.Finalizer => AllPatchType.Finalizer,
             HarmonyPatchType.ReversePatch => AllPatchType.Reverse,
+            HarmonyPatchType.InnerPrefix => AllPatchType.InnerPrefix,
+            HarmonyPatchType.InnerPostfix => AllPatchType.InnerPostfix,
             HarmonyPatchType.All => AllPatchType.All,
             _ => throw new ArgumentOutOfRangeException(nameof(type), type, null)
         }, harmonyID);
@@ -255,6 +266,7 @@ public class JAPatcher : IDisposable {
             if(type.HasFlag(AllPatchType.Replace)) jaInternalPatchInfo.RemoveReplace(id);
             if(type.HasFlag(AllPatchType.Remove)) jaInternalPatchInfo.RemoveRemove(id);
             if(type.HasFlag(AllPatchType.Override)) jaInternalPatchInfo.RemoveOverridePatch(id);
+            // TODO: Support Inner Prefix/Postfix
             MethodInfo replacement = PatchUpdateWrapper(original, patchInfo, jaInternalPatchInfo);
             MethodInfo updateMethod = typeof(Harmony).Assembly.GetType("HarmonyLib.HarmonySharedState").Method("UpdatePatchInfo");
             updateMethod.Invoke(null, updateMethod.GetParameters().Length == 2 ? [original, patchInfo] : [original, replacement, patchInfo]);
@@ -736,13 +748,22 @@ public class JAPatcher : IDisposable {
         RunWaiterPatchForce();
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ClonePatch24(PatchInfo src, PatchInfo dst) {
+        dst.innerprefixes = src.innerprefixes.ToArray();
+        dst.innerpostfixes = src.innerpostfixes.ToArray();
+        dst.VersionCount = src.VersionCount;
+    }
+
     private static (PatchInfo, JAInternalPatchInfo) ClonePatch(PatchInfo patchInfo, JAInternalPatchInfo jaInternalPatchInfo) {
-        return (new PatchInfo { 
+        PatchInfo newPatchInfo = new() {
                prefixes = patchInfo.prefixes.ToArray(),
                postfixes = patchInfo.postfixes.ToArray(),
                transpilers = patchInfo.transpilers.ToArray(),
                finalizers = patchInfo.finalizers.ToArray()
-           }, new JAInternalPatchInfo {
+        };
+        if(IsHarmony24) ClonePatch24(patchInfo, newPatchInfo);
+        return (newPatchInfo, new JAInternalPatchInfo {
                tryPrefixes = jaInternalPatchInfo.tryPrefixes.ToArray(),
                tryPostfixes = jaInternalPatchInfo.tryPostfixes.ToArray(),
                replaces = jaInternalPatchInfo.replaces.ToArray(),

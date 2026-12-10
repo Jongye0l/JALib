@@ -13,8 +13,10 @@ public enum AllPatchType {
     Reverse = 256,
     Override = 512,
     ReplaceTranspiler = 1024,
+    InnerPrefix = 2048,
+    InnerPostfix = 4096,
     AllPrefix = Prefix | TryPrefix | Remove | Override,
     AllPostfix = Postfix | TryPostfix,
     AllTranspiler = Transpiler | Replace | ReplaceTranspiler,
-    All = AllPrefix | AllPostfix | AllTranspiler | Finalizer | Reverse
+    All = AllPrefix | AllPostfix | AllTranspiler | Finalizer | Reverse | InnerPrefix | InnerPostfix
 }

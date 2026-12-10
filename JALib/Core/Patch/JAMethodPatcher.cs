@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using HarmonyLib;
 using JALib.JAException;
@@ -10,7 +11,7 @@ using JALib.Tools;
 namespace JALib.Core.Patch;
 
 #pragma warning disable CS0414
-class JAMethodPatcher {
+partial class JAMethodPatcher {
     private static Dictionary<int, int> _parameterMap = new();
     private static Dictionary<int, FieldInfo> _parameterFields = new();
     private static bool _isOldHarmony = typeof(Harmony).Assembly.GetName().Version < new Version(2, 3, 0, 0);
@@ -29,7 +30,7 @@ class JAMethodPatcher {
 
     public JAMethodPatcher(MethodBase original, PatchInfo patchInfo, JAInternalPatchInfo jaInternalPatchInfo) {
         debug = patchInfo.Debugging || Harmony.DEBUG || jaInternalPatchInfo.IsDebug();
-        SortPatchMethods(original, patchInfo.prefixes.Concat(jaInternalPatchInfo.tryPrefixes).Concat(jaInternalPatchInfo.removes).ToArray(), debug, out prefixes);
+        SortPatchMethodsNoReturn(original, patchInfo.prefixes.Concat(jaInternalPatchInfo.tryPrefixes).Concat(jaInternalPatchInfo.removes).ToArray(), debug, out prefixes);
         removes = jaInternalPatchInfo.removes;
         SetupPrefixRemove();
         List<MethodInfo> prefix = prefixes.Select(patch => patch.PatchMethod).ToList();
@@ -47,7 +48,7 @@ class JAMethodPatcher {
             transpiler = SortPatchMethods(original, patchInfo.transpilers, debug, out transpilers);
             SetupReplace(original, jaInternalPatchInfo, transpiler);
         }
-        originalPatcher = typeof(Harmony).Assembly.GetType("HarmonyLib.MethodPatcher").New(original, null, prefix, postfix, transpiler, finalizer, debug);
+        originalPatcher = CreateOriginalPatcher(original, null, prefix, postfix, transpiler, finalizer, removes.Length == 0 ? patchInfo : null, debug);
     }
 
     public JAMethodPatcher(HarmonyMethod standin, MethodBase source, JAInternalPatchInfo jaInternalPatchInfo, MethodInfo postTranspiler) {
@@ -63,7 +64,7 @@ class JAMethodPatcher {
             transpilers = transpilers.Concat([CreateEmptyPatch(postTranspiler)]).ToArray();
         }
         SetupReplace(original, jaInternalPatchInfo, transpiler);
-        originalPatcher = typeof(Harmony).Assembly.GetType("HarmonyLib.MethodPatcher").New(original, source, none, none, transpiler, none, debug);
+        originalPatcher = CreateOriginalPatcher(original, source, none, none, transpiler, none, null, debug);
     }
 
     public JAMethodPatcher(ReversePatchData data, PatchInfo patchInfo, JAInternalPatchInfo jaInternalPatchInfo) {
@@ -77,7 +78,7 @@ class JAMethodPatcher {
         Func<MethodInfo, HarmonyLib.Patch> changeFunc = attribute.TryCatchChildren ? method => CreateEmptyTryPatch(method, mod) : CreateEmptyPatch;
         HarmonyLib.Patch[] children = customPatchMethods.Where(method => method.Name.Contains("Prefix")).Select(changeFunc).ToArray();
         if(attribute.PatchType.HasFlag(ReversePatchType.PrefixCombine)) {
-            SortPatchMethods(original, patchInfo.prefixes.Concat(jaInternalPatchInfo.tryPrefixes).Concat(jaInternalPatchInfo.removes).ToArray(), debug, out prefixes);
+            SortPatchMethodsNoReturn(original, patchInfo.prefixes.Concat(jaInternalPatchInfo.tryPrefixes).Concat(jaInternalPatchInfo.removes).ToArray(), debug, out prefixes);
             removes = jaInternalPatchInfo.removes;
             SetupPrefixRemove();
             tryPrefixes = jaInternalPatchInfo.tryPrefixes;
@@ -90,7 +91,7 @@ class JAMethodPatcher {
         }
         children = customPatchMethods.Where(method => method.Name.Contains("Postfix")).Select(changeFunc).ToArray();
         if(attribute.PatchType.HasFlag(ReversePatchType.PostfixCombine)) {
-            SortPatchMethods(original, patchInfo.postfixes.Concat(jaInternalPatchInfo.tryPostfixes).ToArray(), debug, out postfixes);
+            SortPatchMethodsNoReturn(original, patchInfo.postfixes.Concat(jaInternalPatchInfo.tryPostfixes).ToArray(), debug, out postfixes);
             tryPostfixes = jaInternalPatchInfo.tryPostfixes;
             if(attribute.TryCatchChildren) tryPostfixes = tryPostfixes.Concat(children.Select(patch => (TriedPatchData) patch)).ToArray();
             postfixes = postfixes.Concat(children).ToArray();
@@ -100,7 +101,7 @@ class JAMethodPatcher {
         }
         children = customPatchMethods.Where(method => method.Name.Contains("Finalizer")).Select(CreateEmptyPatch).ToArray();
         if(attribute.PatchType.HasFlag(ReversePatchType.FinalizerCombine)) {
-            SortPatchMethods(original, patchInfo.finalizers.ToArray(), debug, out finalizers);
+            SortPatchMethodsNoReturn(original, patchInfo.finalizers.ToArray(), debug, out finalizers);
             finalizers = finalizers.Concat(children).ToArray();
         } else finalizers = children;
         overridePatches = attribute.PatchType.HasFlag(ReversePatchType.OverrideCombine) ? jaInternalPatchInfo.overridePatches : [];
@@ -110,22 +111,22 @@ class JAMethodPatcher {
         } else {
             children = new[] {((Delegate) ChangeParameter).Method}.Concat(customPatchMethods.Where(method => method.Name.Contains("Transpiler"))).Select(CreateEmptyPatch).ToArray();
             if(attribute.PatchType.HasFlag(ReversePatchType.TranspilerCombine)) {
-                SortPatchMethods(original, patchInfo.transpilers.ToArray(), debug, out transpilers);
+                SortPatchMethodsNoReturn(original, patchInfo.transpilers.ToArray(), debug, out transpilers);
                 transpilers = transpilers.Concat(children).ToArray();
             } else transpilers = children;
             if(attribute.PatchType.HasFlag(ReversePatchType.ReplaceCombine)) SetupReplace(original, jaInternalPatchInfo, null);
         }
-        originalPatcher = typeof(Harmony).Assembly.GetType("HarmonyLib.MethodPatcher").New(original, data.Original,
-            prefixes.Select(patch => patch.PatchMethod).ToList(),
-            postfixes.Select(patch => patch.PatchMethod).ToList(),
-            transpilers.Select(patch => patch.PatchMethod).ToList(),
-            finalizers.Select(patch => patch.PatchMethod).ToList(), debug);
+        List<MethodInfo> prefixList = prefixes.Select(patch => patch.PatchMethod).ToList();
+        List<MethodInfo> postfixList = postfixes.Select(patch => patch.PatchMethod).ToList();
+        List<MethodInfo> transpilerList = transpilers.Select(patch => patch.PatchMethod).ToList();
+        List<MethodInfo> finalizerList = finalizers.Select(patch => patch.PatchMethod).ToList();
+        originalPatcher = CreateOriginalPatcher(original, data.Original, prefixList, postfixList, transpilerList, finalizerList, null, debug);
     }
 
     private void SetupReplace(MethodBase original, JAInternalPatchInfo jaInternalPatchInfo, List<MethodInfo> transpiler) {
-        SortPatchMethods(original, jaInternalPatchInfo.replaces, debug, out HarmonyLib.Patch[] replaces);
+        SortPatchMethodsNoReturn(original, jaInternalPatchInfo.replaces, debug, out HarmonyLib.Patch[] replaces);
         replace = replaces.Length == 0 ? null : replaces.Last().PatchMethod;
-        if(replace == null || customReverse) return;
+        if((object) replace == null || customReverse) return;
         MethodInfo method = ((Delegate) ChangeParameter).Method;
         HarmonyLib.Patch[] newTranspilers = new HarmonyLib.Patch[transpilers.Length + 1];
         transpilers.CopyTo(newTranspilers, 0);
@@ -147,15 +148,94 @@ class JAMethodPatcher {
         }).ToArray();
     }
 
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	internal static object CreateOriginalPatcher(MethodBase original, MethodBase source, List<MethodInfo> prefix, List<MethodInfo> postfix,
+												  List<MethodInfo> transpiler, List<MethodInfo> finalizer, PatchInfo patchInfo, bool debug)
+		=> throw new NotImplementedException();
+
+	internal static IEnumerable<CodeInstruction> CreateOriginalPatcherTranspiler(IEnumerable<CodeInstruction> instructions, ILGenerator generator) {
+		Assembly assembly = typeof(Harmony).Assembly;
+		if(!JAPatcher.IsHarmony24) {
+			return [
+				new CodeInstruction(OpCodes.Ldarg_0),
+				new CodeInstruction(OpCodes.Ldarg_1),
+				new CodeInstruction(OpCodes.Ldarg_2),
+				new CodeInstruction(OpCodes.Ldarg_3),
+				new CodeInstruction(OpCodes.Ldarg_S, 4),
+				new CodeInstruction(OpCodes.Ldarg_S, 5),
+				new CodeInstruction(OpCodes.Ldarg_S, 7),
+				new CodeInstruction(OpCodes.Newobj, typeof(Harmony).Assembly.GetType("HarmonyLib.MethodPatcher").Constructor()),
+				new CodeInstruction(OpCodes.Ret)
+			];
+		}
+		Type methodCreatorType = assembly.GetType("HarmonyLib.MethodCreator");
+		Type methodCreatorConfigType = assembly.GetType("HarmonyLib.MethodCreatorConfig");
+		Type infixListType = typeof(List<>).MakeGenericType(assembly.GetType("HarmonyLib.Infix"));
+		MethodInfo getInfixesMethod = assembly.GetType("HarmonyLib.PatchFunctions").Method("GetInfixes");
+		Label noInfix = generator.DefineLabel();
+		Label doneInfix = generator.DefineLabel();
+		// List<Infix> innerPrefixes = patchInfo != null ? PatchFunctions.GetInfixes(patchInfo.innerprefixes) : new List<Infix>();
+		// List<Infix> innerPostfixes = patchInfo != null ? PatchFunctions.GetInfixes(patchInfo.innerpostfixes) : new List<Infix>();
+		// return new MethodCreator(new MethodCreatorConfig(original, source, prefix, postfix, transpiler, finalizer, innerPrefixes, innerPostfixes, debug));
+		return [
+			new CodeInstruction(OpCodes.Ldarg_0),
+			new CodeInstruction(OpCodes.Ldarg_1),
+			new CodeInstruction(OpCodes.Ldarg_2),
+			new CodeInstruction(OpCodes.Ldarg_3),
+			new CodeInstruction(OpCodes.Ldarg_S, 4),
+			new CodeInstruction(OpCodes.Ldarg_S, 5),
+			new CodeInstruction(OpCodes.Ldarg_S, 6),
+			new CodeInstruction(OpCodes.Brfalse, noInfix),
+			new CodeInstruction(OpCodes.Ldarg_S, 6),
+			new CodeInstruction(OpCodes.Ldfld, SimpleReflect.Field(typeof(PatchInfo), "innerprefixes")),
+			new CodeInstruction(OpCodes.Call, getInfixesMethod),
+			new CodeInstruction(OpCodes.Ldarg_S, 6),
+			new CodeInstruction(OpCodes.Ldfld, SimpleReflect.Field(typeof(PatchInfo), "innerpostfixes")),
+			new CodeInstruction(OpCodes.Call, getInfixesMethod),
+			new CodeInstruction(OpCodes.Br, doneInfix),
+			new CodeInstruction(OpCodes.Newobj, infixListType.Constructor([])).WithLabels(noInfix),
+			new CodeInstruction(OpCodes.Dup),
+			new CodeInstruction(OpCodes.Ldarg_S, 7).WithLabels(doneInfix),
+			new CodeInstruction(OpCodes.Newobj, methodCreatorConfigType.Constructor()),
+			new CodeInstruction(OpCodes.Newobj, methodCreatorType.Constructor()),
+			new CodeInstruction(OpCodes.Ret)
+		];
+	}
+
+    private static List<MethodInfo> PatchesToMethods(HarmonyLib.Patch[] sorted, MethodBase original) {
+        List<MethodInfo> list = new(sorted.Length);
+        foreach(HarmonyLib.Patch patch in sorted) list.Add(patch.GetMethod(original));
+        return list;
+    }
+
     internal static List<MethodInfo> SortPatchMethods(MethodBase original, HarmonyLib.Patch[] patches, bool debug, out HarmonyLib.Patch[] sortedPatches) {
         object patchSorter = typeof(Harmony).Assembly.GetType("HarmonyLib.PatchSorter").New(patches, debug);
+        if(JAPatcher.IsHarmony24) {
+            sortedPatches = patchSorter.Invoke<HarmonyLib.Patch[]>("Sort");
+            return PatchesToMethods(sortedPatches, original);
+        }
         List<MethodInfo> sortedMethods = patchSorter.Invoke<List<MethodInfo>>("Sort", original);
         sortedPatches = patchSorter.GetValue<HarmonyLib.Patch[]>("sortedPatchArray");
         return sortedMethods;
     }
 
-    internal static IEnumerable<CodeInstruction> SortPatchMethodsTranspiler(IEnumerable<CodeInstruction> instructions) {
+    internal static IEnumerable<CodeInstruction> SortPatchMethodsTranspiler(IEnumerable<CodeInstruction> instructions, ILGenerator generator) {
         Type patchSorterType = typeof(Harmony).Assembly.GetType("HarmonyLib.PatchSorter");
+        if(JAPatcher.IsHarmony24) {
+            return [
+                new CodeInstruction(OpCodes.Ldarg_3),
+                new CodeInstruction(OpCodes.Ldarg_1),
+                new CodeInstruction(OpCodes.Ldarg_2),
+                new CodeInstruction(OpCodes.Newobj, patchSorterType.Constructor()),
+                new CodeInstruction(OpCodes.Call, patchSorterType.Method("Sort")),
+                new CodeInstruction(OpCodes.Stind_Ref),
+                new CodeInstruction(OpCodes.Ldarg_3),
+                new CodeInstruction(OpCodes.Ldind_Ref),
+                new CodeInstruction(OpCodes.Ldarg_0),
+                new CodeInstruction(OpCodes.Call, ((Delegate) PatchesToMethods).Method),
+                new CodeInstruction(OpCodes.Ret)
+            ];
+        }
         return [
             new CodeInstruction(OpCodes.Ldarg_1),
             new CodeInstruction(OpCodes.Ldarg_2),
@@ -164,6 +244,45 @@ class JAMethodPatcher {
             new CodeInstruction(OpCodes.Ldloc_0),
             new CodeInstruction(OpCodes.Ldarg_0),
             new CodeInstruction(OpCodes.Call, patchSorterType.Method("Sort")),
+            new CodeInstruction(OpCodes.Ldarg_3),
+            new CodeInstruction(OpCodes.Ldloc_0),
+            new CodeInstruction(OpCodes.Ldfld, SimpleReflect.Field(patchSorterType, "sortedPatchArray")),
+            new CodeInstruction(OpCodes.Stind_Ref),
+            new CodeInstruction(OpCodes.Ret)
+        ];
+    }
+
+    internal static void SortPatchMethodsNoReturn(MethodBase original, HarmonyLib.Patch[] patches, bool debug, out HarmonyLib.Patch[] sortedPatches) {
+        object patchSorter = typeof(Harmony).Assembly.GetType("HarmonyLib.PatchSorter").New(patches, debug);
+        if(JAPatcher.IsHarmony24) sortedPatches = patchSorter.Invoke<HarmonyLib.Patch[]>("Sort");
+        else {
+            patchSorter.Invoke("Sort", original);
+            sortedPatches = patchSorter.GetValue<HarmonyLib.Patch[]>("sortedPatchArray");
+        }
+    }
+
+    internal static IEnumerable<CodeInstruction> SortPatchMethodsNoReturnTranspiler(IEnumerable<CodeInstruction> instructions, ILGenerator generator) {
+        Type patchSorterType = typeof(Harmony).Assembly.GetType("HarmonyLib.PatchSorter");
+        if(JAPatcher.IsHarmony24) {
+            return [
+                new CodeInstruction(OpCodes.Ldarg_3),
+                new CodeInstruction(OpCodes.Ldarg_1),
+                new CodeInstruction(OpCodes.Ldarg_2),
+                new CodeInstruction(OpCodes.Newobj, patchSorterType.Constructor()),
+                new CodeInstruction(OpCodes.Call, patchSorterType.Method("Sort")),
+                new CodeInstruction(OpCodes.Stind_Ref),
+                new CodeInstruction(OpCodes.Ret)
+            ];
+        }
+        return [
+            new CodeInstruction(OpCodes.Ldarg_1),
+            new CodeInstruction(OpCodes.Ldarg_2),
+            new CodeInstruction(OpCodes.Newobj, patchSorterType.Constructor()),
+            new CodeInstruction(OpCodes.Stloc_0),
+            new CodeInstruction(OpCodes.Ldloc_0),
+            new CodeInstruction(OpCodes.Ldarg_0),
+            new CodeInstruction(OpCodes.Call, patchSorterType.Method("Sort")),
+            new CodeInstruction(OpCodes.Pop),
             new CodeInstruction(OpCodes.Ldarg_3),
             new CodeInstruction(OpCodes.Ldloc_0),
             new CodeInstruction(OpCodes.Ldfld, SimpleReflect.Field(patchSorterType, "sortedPatchArray")),
@@ -190,7 +309,7 @@ class JAMethodPatcher {
                 if(originalParameter != null) EmitArg(emitter, originalParameter.Position + (original.IsStatic ? 0 : 1));
                 else if(parameter.Name.StartsWith("___")) {
                     FieldInfo field = patch.TargetType.GetField(parameter.Name[3..]);
-                    if(field == null) throw new Exception("Field Not Found: " + parameter.Name);
+                    if((object) field == null) throw new Exception("Field Not Found: " + parameter.Name);
                     if(field.IsStatic) emitter.Emit(parameter.ParameterType.IsByRef ? OpCodes.Ldsflda : OpCodes.Ldsfld, field);
                     else {
                         emitter.Emit(OpCodes.Ldarg_0);
@@ -1359,14 +1478,14 @@ class JAMethodPatcher {
     }
 
     private static int GetInstanceIndex(MethodBase source, MethodBase original) {
-        if(source == null) return 0;
+        if((object) source == null) return 0;
         if(source.IsStatic) return -1;
         foreach(ParameterInfo parameter in original.GetParameters()) if(parameter.Name == "__instance") return parameter.Position + (original.IsStatic ? 0 : 1);
         return -1;
     }
 
     private static int GetArgIndex(int index, MethodBase source, MethodBase original) {
-        if(source == null || index == -1) return index;
+        if((object) source == null || index == -1) return index;
         if(!source.IsStatic) index--;
         ParameterInfo curParam = source.GetParameters()[index];
         foreach(ParameterInfo parameter in original.GetParameters()) if(parameter.Name == curParam.Name) return parameter.Position + (original.IsStatic ? 0 : 1);
@@ -1485,12 +1604,16 @@ class JAMethodPatcher {
     }
 
     internal static List<CodeInstruction> GetInstructions(ILGenerator generator, MethodBase method, int maxTranspilers, JAInternalPatchInfo jaInternalPatchInfo) {
-        Type methodPatcher = typeof(Harmony).Assembly.GetType("HarmonyLib.MethodPatcher");
+        if((object) method == null) throw new ArgumentNullException(nameof(method));
         MethodInfo replace = SortPatchMethods(method, jaInternalPatchInfo.replaces, false, out _).Last();
-        LocalBuilder[] existingVariables = method != null ? methodPatcher.Invoke<LocalBuilder[]>("DeclareOriginalLocalVariables", generator, replace) : throw new ArgumentNullException(nameof (method));
-        bool useShift = typeof(Harmony).Assembly.GetType("HarmonyLib.StructReturnBuffer").Invoke<bool>("NeedsFix", [method]);
+        Type methodPatcher = typeof(Harmony).Assembly.GetType(JAPatcher.IsHarmony24 ? "HarmonyLib.MethodPatcherTools" : "HarmonyLib.MethodPatcher");
+        LocalBuilder[] existingVariables = methodPatcher.Invoke<LocalBuilder[]>("DeclareOriginalLocalVariables", generator, replace);
+        Type structReturnBuffer = typeof(Harmony).Assembly.GetType("HarmonyLib.StructReturnBuffer");
         object methodCopier = typeof(Harmony).Assembly.GetType("HarmonyLib.MethodCopier").New(replace, generator, existingVariables);
-        methodCopier.Invoke("SetArgumentShift", useShift);
+        if((object) structReturnBuffer != null) {
+            bool useShift = structReturnBuffer.Invoke<bool>("NeedsFix", [method]);
+            methodCopier.Invoke("SetArgumentShift", useShift);
+        }
         Patches patchInfo = Harmony.GetPatchInfo(method);
         List<MethodInfo> transpilers = methodCopier.GetValue<List<MethodInfo>>("transpilers");
         transpilers.Add(((Delegate) ChangeParameter).Method);
@@ -1502,7 +1625,12 @@ class JAMethodPatcher {
         }
         lock(_parameterMap) {
             SetupParameter(replace, method, false);
-            return methodCopier.Invoke<List<CodeInstruction>>("Finalize", [typeof(Harmony).Assembly.GetType("HarmonyLib.Emitter"), typeof(List<Label>), typeof(bool).MakeByRefType()], null, null, false);
+            MethodInfo finalize = methodCopier.GetType().Methods("Finalize").First(m => m.DeclaringType != typeof(object));
+            if(JAPatcher.IsHarmony24)
+                return finalize.Invoke<List<CodeInstruction>>(methodCopier, [false, false, false, null]);
+            return finalize.GetParameters().Length == 4
+                ? finalize.Invoke<List<CodeInstruction>>(methodCopier, [null, null, false, false])
+                : finalize.Invoke<List<CodeInstruction>>(methodCopier, [null, null, false]);
         }
     }
 }
