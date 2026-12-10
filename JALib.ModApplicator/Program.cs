@@ -185,7 +185,7 @@ End:
     private static async Task<HttpResponseMessage> GetResponse(string url) {
         Uri uri = new(url, UriKind.RelativeOrAbsolute);
         while(true) {
-            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(10000));
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(10));
             HttpResponseMessage response = await Client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             if((uint) response.StatusCode < 300 || (uint) response.StatusCode >= 400 || (object) response.Headers.Location == null) return response;
             uri = response.Headers.Location;
